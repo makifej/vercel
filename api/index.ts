@@ -1,5 +1,6 @@
 import express from "express";
 import axios from "axios";
+import Anthropic from "@anthropic-ai/sdk";
 import dotenv from "dotenv";
 import { createHash } from "crypto";
 
@@ -7,41 +8,14 @@ dotenv.config();
 const app = express();
 app.use(express.json());
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-
-if (!GEMINI_API_KEY) {
-  throw new Error("GEMINI_API_KEY is not defined in environment variables");
+if (!process.env.ANTHROPIC_API_KEY) {
+  throw new Error("ANTHROPIC_API_KEY is not defined in environment variables");
 }
-
-// Which Gemini model both endpoints (/chat + /timeline) call. Single source of truth,
-// env-overridable WITHOUT a code change: set GEMINI_MODEL in Vercel to flip.
-// NOTE (2026-07-13): "gemini-2.5-pro" is NOT usable with this API key — Google returns
-// 404 "no longer available to new users" (the model is gated to existing paying users).
-// The newer 3.x-pro-preview models also 404 on this key/tier. So the default stays on the
-// known-good, accessible "gemini-2.5-flash"; accessing a Pro model needs a billing-enabled
-// / upgraded Google API key first (then set GEMINI_MODEL to the working Pro id).
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-
-// Optional thinking control for the 3.x models. Gemini 3.x uses a thinkingLevel
-// ("low" | "high"), NOT a numeric budget — and the Pro models REJECT budget 0
-// ("This model only works in thinking mode"). Setting GEMINI_THINKING_LEVEL=low makes
-// gemini-3.1-pro-preview answer in ~4s instead of ~10s while keeping Pro's capability
-// (a "fast Pro"). Empty = the model's own default thinking. Only sent when non-empty, so
-// models that don't accept it (or when we want the default) are unaffected.
-const GEMINI_THINKING_LEVEL = process.env.GEMINI_THINKING_LEVEL || "";
-// 2.5-family speed fix (measured live 2026-07-15): gemini-2.5-flash "thinks" by default and
-// burned 288-550 thought-tokens even on a one-line command — 2.0-3.8s versus 0.9-1.3s with
-// thinkingBudget=0, identical output. Structured extraction with our explicit rules doesn't
-// need thinking, so the budget defaults to 0; GEMINI_THINKING_BUDGET in Vercel re-enables it
-// (e.g. "-1" = dynamic) without a code change. thinkingLevel (3.x naming, above) wins if set.
-const GEMINI_THINKING_BUDGET = process.env.GEMINI_THINKING_BUDGET ?? "0";
-// TEMP DIAG (2026-07-15): az utolso Gemini-hivassorozat idozitese, x-diag fejlecbe.
-let LAST_GEMINI_DIAG = "";
-const THINKING_CONFIG = GEMINI_THINKING_LEVEL
-  ? { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } }
-  : GEMINI_THINKING_BUDGET !== "" && GEMINI_MODEL.startsWith("gemini-2.5")
-    ? { thinkingConfig: { thinkingBudget: parseInt(GEMINI_THINKING_BUDGET, 10) } }
-    : {};
+// 2026-12-11: Gemini -> Claude (user-döntés, költség). A modell env-ből cserélhető.
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-haiku-5-5";
+const anthropic = new Anthropic({ timeout: 25_000 });
+// TEMP DIAG: latest call's timing/token line for the x-diag response header.
+let LAST_AI_DIAG = "";
 
 // Cuts the first balanced {...} or [...] region out of a reply that wraps its JSON in
 // markdown fences or prose — the model intermittently disobeys "JSON only" (proven live
@@ -106,26 +80,30 @@ function parseWithRepair(text: string): any | null {
 // surfaced as an opaque ParseError (live 2026-07-15 10:23). A thrown error becomes the
 // caller's 500 — an honest, retryable signal instead of a fake success.
 async function generateNormalisedJson(
-  requestBody: any,
+  systemPrompt: string,
+  userPrompt: string,
   normalise: (parsed: any) => string | null,
   maxAttempts = 3
 ): Promise<string> {
   let lastText = "";
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const tCall = Date.now();
-    const response = await axios.post(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`,
-      requestBody,
-      { headers: { "Content-Type": "application/json" } }
-    );
-    lastText = response.data.candidates[0].content.parts[0].text;
-    const usage = response.data.usageMetadata || {};
-    // TEMP DIAG (2026-07-15 lassúság-vadászat): per-hívás bontás a runtime logba.
-    LAST_GEMINI_DIAG =
-      `a${attempt + 1}=${Date.now() - tCall}ms model=${GEMINI_MODEL} ` +
-      `pTok=${usage.promptTokenCount} thinkTok=${usage.thoughtsTokenCount ?? 0} ` +
-      `outTok=${usage.candidatesTokenCount}`;
-    console.log("gemini " + LAST_GEMINI_DIAG);
+    const response = await anthropic.messages.create({
+      model: CLAUDE_MODEL,
+      max_tokens: 16000,
+      // Szabálykövető kinyerés, gondolkodás nélkül gyorsabb és olcsóbb.
+      thinking: { type: "disabled" },
+      // A szabályrendszer kérésről kérésre azonos, ezért gyorsítótárazható.
+      system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: userPrompt }],
+    });
+    lastText = response.content.find((b) => b.type === "text")?.text ?? "";
+    const usage = response.usage;
+    LAST_AI_DIAG =
+      `a${attempt + 1}=${Date.now() - tCall}ms model=${CLAUDE_MODEL} ` +
+      `inTok=${usage.input_tokens} cacheTok=${usage.cache_read_input_tokens ?? 0} ` +
+      `outTok=${usage.output_tokens} stop=${response.stop_reason}`;
+    console.log("claude " + LAST_AI_DIAG);
     const parsed = parseWithRepair(lastText);
     if (parsed !== null) {
       const norm = normalise(parsed);
@@ -136,7 +114,7 @@ async function generateNormalisedJson(
     `generateNormalisedJson: no parseable JSON after ${maxAttempts} attempts; ` +
       `last reply head: ${lastText.slice(0, 300)}`
   );
-  throw new Error(`Gemini returned no parseable JSON after ${maxAttempts} attempts`);
+  throw new Error(`Claude returned no parseable JSON after ${maxAttempts} attempts`);
 }
 
 // ---------------------------------------------------------------------------
@@ -661,31 +639,18 @@ app.post("/chat", async (req, res): Promise<any> => {
         Remember: Return ONLY the JSON object, no extra text or formatting.
     `;
 
-  const requestBody = {
-    contents: [
-      { role: "user", parts: [{ text: systemPrompt }] },
-      { role: "model", parts: [{ text: "Okay, I understand. I will parse your reminder requests and return only valid JSON according to your specified format and rules." }] },
-      { role: "user", parts: [{ text: userPrompt }] },
-    ],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: "application/json",
-      ...THINKING_CONFIG,
-    },
-  };
-
   try {
     // /chat must return a SINGLE reminder object. Unwrap a top-level array (Pro wraps even
     // one reminder in [ ... ]); the helper retries on truncated/invalid JSON.
-    const out = await generateNormalisedJson(requestBody, (parsed) => {
+    const out = await generateNormalisedJson(systemPrompt, userPrompt, (parsed) => {
       const obj = Array.isArray(parsed) ? parsed[0] : parsed;
       return obj && typeof obj === "object" ? JSON.stringify(obj) : null;
     });
-    res.setHeader("x-diag", `rl=${tRl - tReq}ms gemini=${Date.now() - tRl}ms ${LAST_GEMINI_DIAG}`);
+    res.setHeader("x-diag", `rl=${tRl - tReq}ms ai=${Date.now() - tRl}ms ${LAST_AI_DIAG}`);
     res.send(out);
   } catch (error) {
-    console.error("Error calling Gemini API:", error);
-    res.status(500).send({ error: `Failed to fetch response from Gemini\n${error}` });
+    console.error("Error calling Claude API:", error);
+    res.status(500).send({ error: `Failed to fetch response from Claude\n${error}` });
   }
 });
 
@@ -756,30 +721,17 @@ app.post("/timeline", async (req, res): Promise<any> => {
         Remember: Return ONLY the JSON array, no extra text or formatting.
     `;
 
-  const requestBody = {
-    contents: [
-      { role: "user", parts: [{ text: systemPrompt }] },
-      { role: "model", parts: [{ text: "Okay, I understand. I will parse your task timeline requests and return only valid JSON according to your specified format and rules, as an array of task objects." }] },
-      { role: "user", parts: [{ text: userPrompt }] },
-    ],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: "application/json",
-      ...THINKING_CONFIG,
-    },
-  };
-
   try {
     // /timeline must return a JSON ARRAY of task objects. Wrap a bare object (one-task day);
     // the helper retries on truncated/invalid JSON.
-    const out = await generateNormalisedJson(requestBody, (parsed) => {
+    const out = await generateNormalisedJson(systemPrompt, userPrompt, (parsed) => {
       if (Array.isArray(parsed)) return JSON.stringify(parsed);
       return parsed && typeof parsed === "object" ? JSON.stringify([parsed]) : null;
     });
     res.send(out);
   } catch (error) {
-    console.error("Error calling Gemini API:", error);
-    res.status(500).send({ error: `Failed to fetch response from Gemini\n${error}` });
+    console.error("Error calling Claude API:", error);
+    res.status(500).send({ error: `Failed to fetch response from Claude\n${error}` });
   }
 });
 
